@@ -1,13 +1,30 @@
 name: Star Cineplex Ticket Watcher
 
 on:
-  schedule:
-    - cron: '*/05 * * * *'
   workflow_dispatch:
+    inputs:
+      movie_url:
+        description: "Override movie URL (for testing only)"
+        required: false
+        default: ""
+      test_mode:
+        description: "Send a [TEST] alert and do not save state"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "*/10 * * * *"
+
+permissions:
+  contents: write   # needed to commit the .notified file
+
+concurrency:
+  group: ticket-watcher
+  cancel-in-progress: false
 
 jobs:
   check-tickets:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -15,15 +32,37 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
-          pip install requests playwright
-          playwright install chromium
+          pip install playwright requests
+          playwright install --with-deps chromium
 
       - name: Run watcher
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MOVIE_URL: ${{ inputs.movie_url }}
+          TEST_MODE: ${{ inputs.test_mode && '1' || '' }}
         run: python watcher.py
+
+      - name: Upload debug snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Save notified state
+        if: success()
+        run: |
+          if [ -f .notified ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .notified
+            git commit -m "Mark tickets as notified" || exit 0
+            git push
+          fi
