@@ -11,11 +11,15 @@ on:
         description: "Send a [TEST] alert and do not save state"
         type: boolean
         default: false
+      save_debug:
+        description: "Save HTML, text, and screenshot debug files"
+        type: boolean
+        default: false
   schedule:
     - cron: "*/10 * * * *"
 
 permissions:
-  contents: write   # needed to commit the .notified file
+  contents: write
 
 concurrency:
   group: ticket-watcher
@@ -33,11 +37,24 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('watcher.py') }}
 
       - name: Install dependencies
         run: |
+          python -m pip install --upgrade pip
           pip install playwright requests
-          playwright install --with-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install --with-deps chromium
+          else
+            playwright install-deps chromium
+          fi
 
       - name: Run watcher
         env:
@@ -45,6 +62,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MOVIE_URL: ${{ inputs.movie_url }}
           TEST_MODE: ${{ inputs.test_mode && '1' || '' }}
+          SAVE_DEBUG: ${{ inputs.save_debug && '1' || '' }}
+          NOTIFY_ERRORS: "1"
         run: python watcher.py
 
       - name: Upload debug snapshot
@@ -56,13 +75,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Save notified state
-        if: success()
+      - name: Save notified and error state
+        if: always()
         run: |
-          if [ -f .notified ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .notified
-            git commit -m "Mark tickets as notified" || exit 0
-            git push
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase || true
+          git add -f .notified_*.json .last_error.json 2>/dev/null || true
+          git diff --cached --quiet && exit 0
+          git commit -m "Update ticket watcher state"
+          git push
+
+      - name: Notify Telegram on workflow failure
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python -c '
+          import os, requests
+          msg = (
+              "⚠️ GitHub Actions Ticket Watcher Step Failed\n"
+              f"Workflow: {os.environ.get(\"GITHUB_WORKFLOW\", \"\")}\n"
+              f"Run: {os.environ.get(\"GITHUB_SERVER_URL\", \"\")}/{os.environ.get(\"GITHUB_REPOSITORY\", \"\")}/actions/runs/{os.environ.get(\"GITHUB_RUN_ID\", \"\")}"
+          )
+          requests.post(
+              f"https://api.telegram.org/bot{os.environ[\"TELEGRAM_TOKEN\"].strip()}/sendMessage",
+              json={"chat_id": os.environ["TELEGRAM_CHAT_ID"].strip(), "text": msg},
+              timeout=15,
+          ).raise_for_status()
+          '
